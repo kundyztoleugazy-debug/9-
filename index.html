@@ -154,7 +154,7 @@
                             <div class="text-xs sm:text-sm text-slate-600 font-medium mt-1">заданий</div>
                         </div>
                         <div class="p-4 rounded-xl bg-slate-50 border border-slate-200/80 text-center">
-                            <div class="text-2xl sm:text-3xl font-extrabold text-indigo-600">35</div>
+                            <div class="text-2xl sm:text-3xl font-extrabold text-indigo-600">35 + 10</div>
                             <div class="text-xs sm:text-sm text-slate-600 font-medium mt-1">минут</div>
                         </div>
                         <div class="p-4 rounded-xl bg-slate-50 border border-slate-200/80 text-center">
@@ -1769,7 +1769,10 @@
             }));
         }
 
-        const TOTAL_TIME_SECONDS = 35 * 60;
+        const MAIN_TIME_SECONDS = 35 * 60;
+        const EXTRA_TIME_SECONDS = 10 * 60;
+        const TOTAL_TIME_SECONDS = MAIN_TIME_SECONDS + EXTRA_TIME_SECONDS;
+        let timerDeadline = 0;
         const MAX_VIOLATIONS = 3;
 
         let questionsData = [];
@@ -1999,26 +2002,27 @@
 
         function startTimer() {
             clearInterval(timerInterval);
-            updateTimerDisplay();
-            timerInterval = setInterval(() => {
-                timeRemaining--;
+            timerDeadline = Date.now() + TOTAL_TIME_SECONDS * 1000;
+            const tick = () => {
+                timeRemaining = Math.max(0, Math.ceil((timerDeadline - Date.now()) / 1000));
                 updateTimerDisplay();
-                if (timeRemaining <= 0) {
-                    clearInterval(timerInterval);
-                    submitQuiz('timeout');
-                }
-            }, 1000);
+                if (!timeRemaining) clearInterval(timerInterval);
+            };
+            tick();
+            timerInterval = setInterval(tick, 1000);
         }
 
         function updateTimerDisplay() {
-            const mins = Math.floor(Math.max(0, timeRemaining) / 60);
-            const secs = Math.max(0, timeRemaining) % 60;
+            const extra = timeRemaining <= EXTRA_TIME_SECONDS;
+            const shown = extra ? timeRemaining : timeRemaining - EXTRA_TIME_SECONDS;
+            const mins = Math.floor(shown / 60);
+            const secs = shown % 60;
             const formatted = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
             const displayEl = document.getElementById('timer-display');
             const badgeEl = document.getElementById('timer-badge');
-            displayEl.textContent = formatted;
+            displayEl.textContent = !timeRemaining ? 'Время вышло · сдайте работу' : extra ? 'Доп. время ' + formatted : formatted;
 
-            if (timeRemaining <= 180) {
+            if (extra || shown <= 180) {
                 badgeEl.className = "flex items-center gap-2 px-3 py-1.5 rounded-xl bg-rose-50 border border-rose-300 font-mono font-bold text-rose-700 text-sm sm:text-base timer-urgent";
             } else {
                 badgeEl.className = "flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-200 font-mono font-bold text-slate-800 text-sm sm:text-base";
@@ -2487,7 +2491,7 @@
             document.getElementById('anticheat-modal').classList.add('hidden');
             exitFullscreenSafe();
 
-            const elapsedSeconds = TOTAL_TIME_SECONDS - Math.max(0, timeRemaining);
+            const elapsedSeconds = timerDeadline ? Math.max(0, Math.floor((Date.now() - timerDeadline) / 1000) + TOTAL_TIME_SECONDS) : 0;
             const mins = Math.floor(elapsedSeconds / 60);
             const secs = elapsedSeconds % 60;
             const timeFormatted = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
@@ -2575,7 +2579,6 @@
             document.getElementById('res-variant-badge').textContent = variantCode;
 
             let metaText = `Затраченное время: ${timeFormatted}`;
-            if (reason === 'timeout') metaText = `Время вышло (35:00) • Завершено автоматически`;
             if (reason === 'anticheat') metaText = `ДОСРОЧНАЯ БЛОКИРОВКА (3 нарушения вкладок) • Время: ${timeFormatted}`;
             document.getElementById('res-meta').textContent = metaText;
 
