@@ -644,7 +644,7 @@
             const notice = document.getElementById("sor9-pending");
             if (notice) notice.classList.toggle("hidden", !queue.length);
         }
-        function postGrade9(record) {
+        function postGrade9(record, event) {
             return new Promise((resolve, reject) => {
                 const nonce = crypto.randomUUID();
                 const iframe = document.createElement("iframe");
@@ -661,6 +661,7 @@
                 field.name = "payload";
                 field.value = JSON.stringify({
                     nonce,
+                    event,
                     attemptId: record.attemptId,
                     studentName: record.studentName,
                     studentClass: record.studentClass,
@@ -695,6 +696,17 @@
                 }
             });
         }
+        let presenceTimer = null, lastPresence = 0, presenceBusy = false;
+        function pingGrade9() {
+            if (!isQuizActive || document.hidden || navigator.onLine === false || presenceBusy ||
+                Date.now() - lastPresence < 15000 || !activeAttemptId) return;
+            presenceBusy = true;
+            lastPresence = Date.now();
+            postGrade9({ attemptId: activeAttemptId, studentName, studentClass, variantCode }, 'presence')
+                .catch(() => {}).finally(() => { presenceBusy = false; });
+        }
+        window.addEventListener('online', pingGrade9);
+        document.addEventListener('visibilitychange', pingGrade9);
         async function flushPending() {
             if (sending) return;
             if (!queue.length) { paintSave(serverAcked ? "Результат записан в журнал учителя." : "Журнал учителя принимает результаты после завершения СОР."); return; }
@@ -1784,6 +1796,7 @@
         let studentClass = "";
         let variantCode = "";
         let isQuizActive = false;
+        let activeAttemptId = "";
 
         let violationCount = 0;
         let violationLogs = [];
@@ -2044,6 +2057,7 @@
             studentName = nameInput;
             studentClass = classSelect;
             variantCode = `VAR-${randInt(1000, 9999)}`;
+            activeAttemptId = `${Date.now()}_${variantCode}_${crypto.randomUUID()}`;
 
             questionsData = generateUniqueTestSet();
             userAnswers = questionsData.map(q => {
@@ -2089,6 +2103,10 @@
             renderQuestion(0);
             updateProgressUI();
             startTimer();
+            lastPresence = 0;
+            pingGrade9();
+            clearInterval(presenceTimer);
+            presenceTimer = setInterval(pingGrade9, 60000 + randInt(0, 20000));
         }
 
         function getQuestionStatus(idx) {
@@ -2486,6 +2504,7 @@
             isQuizActive = false;
             submissionReason = reason;
             clearInterval(timerInterval);
+            clearInterval(presenceTimer);
             closeFinishModal();
             closeDictionaryModal();
             document.getElementById('anticheat-modal').classList.add('hidden');
@@ -2537,7 +2556,7 @@
 
             const now = new Date();
             const dateFormatted = now.toLocaleDateString('ru-RU') + ' ' + now.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-            const attemptId = `${Date.now()}_${variantCode}_${Math.random().toString(36).slice(2, 7)}`;
+            const attemptId = activeAttemptId;
             const resultRecordForSave = {
                 attemptId,
                 teacherEmail: TEACHER_EMAIL,
