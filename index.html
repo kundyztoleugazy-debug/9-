@@ -666,7 +666,8 @@
                     studentClass: record.studentClass,
                     variant: record.variantCode,
                     score: record.score,
-                    violations: record.violations
+                    violations: record.violations,
+                    work: record.work
                 });
                 form.append(field);
                 const cleanup = () => {
@@ -680,7 +681,7 @@
                     const message = e.data;
                     if (!message || message.type !== "sor9-journal-ack" || message.nonce !== nonce) return;
                     cleanup();
-                    if (message.saved === true) resolve();
+                    if (message.saved === true && (!record.work || message.workSaved === true)) resolve();
                     else reject(new Error("Запись не подтверждена."));
                 };
                 const timer = setTimeout(() => { cleanup(); reject(new Error("Нет подтверждения.")); }, 22000);
@@ -770,7 +771,8 @@
         window.addEventListener("online", flushPending);
         if (queue.length) setTimeout(flushPending, 500);
         window.saveResultRecord = function (record) {
-            mergeAndSortResults([record]);
+            const { work, ...summary } = record;
+            mergeAndSortResults([summary]);
             if (!queue.some(x => x.attemptId === record.attemptId)) queue.push(record);
             persistPending();
             flushPending();
@@ -2422,6 +2424,59 @@
 
         let lastReportSummaryText = "";
 
+        function snapshotPlain9(html) {
+            if (!html) return "";
+            const t = document.createElement("template");
+            t.innerHTML = String(html);
+            const compact = v => String(v || "").replace(/\s+/g, " ").trim();
+            const tables = [...t.content.querySelectorAll("table")];
+            if (tables.length) {
+                return tables.map(table => [...table.querySelectorAll("tr")].map(r =>
+                    [...r.querySelectorAll("td,th")].map(c => compact(c.textContent)).join(" | ")
+                ).join("\n")).join("\n\n");
+            }
+            if (t.content.querySelector("svg")) return "";
+            return compact(t.content.textContent);
+        }
+
+        function snapshotWork9() {
+            const labels = { mcq: "Выбор ответа", matching: "Соответствие", circuit_trace: "Логическая схема", truth_table: "Таблица истинности" };
+            const safely = (x, cap) => String(x ?? "").slice(0, cap);
+            const cell = v => v === 0 || v === 1 ? String(v) : "—";
+            return questionsData.map((q, idx) => {
+                const u = userAnswers[idx];
+                const pass = evaluateQuestionCorrectness(q, u);
+                const occupancy = getQuestionStatus(idx);
+                let answer = "", expected = "";
+                const parts = [snapshotPlain9(q.text), snapshotPlain9(q.formula), snapshotPlain9(q.table)];
+                if (q.type === "mcq") {
+                    const option = i => Number.isInteger(i) && q.options[i] !== undefined ?
+                        String.fromCharCode(65 + i) + ") " + snapshotPlain9(q.options[i]) : "—";
+                    parts.push(q.options.map((_, i) => option(i)).join("\n"));
+                    answer = option(u);
+                    expected = option(q.correct);
+                } else if (q.type === "matching") {
+                    answer = q.pairs.map((p, i) => snapshotPlain9(p.left) + " → " + (snapshotPlain9(u?.[i]) || "—")).join("\n");
+                    expected = q.pairs.map(p => snapshotPlain9(p.left) + " → " + snapshotPlain9(p.right)).join("\n");
+                } else if (q.type === "circuit_trace") {
+                    const wires = ["w1", "w2", "w3"];
+                    const trace = values => wires.map(k => snapshotPlain9(q.wireDescriptions[k]) + ": " + cell(values?.[k])).join("\n");
+                    answer = trace(u);
+                    expected = trace(q.expectedWires);
+                } else if (q.type === "truth_table") {
+                    const hdr = [...q.vars, snapshotPlain9(q.intermediateHeader), "F"].join(" | ");
+                    const rows = values => [hdr, ...q.expectedRows.map((r, i) =>
+                        [...r.inputs, cell(values?.[i]?.mid), cell(values?.[i]?.final)].join(" | ")
+                    )].join("\n");
+                    answer = rows(u?.rows);
+                    expected = rows(q.expectedRows);
+                }
+                return [idx + 1, q.objective, labels[q.type], safely(parts.filter(Boolean).join("\n\n"), 3500),
+                    safely(answer, 2000), safely(expected, 2000), safely(snapshotPlain9(q.explanation), 2500),
+                    q.points, pass ? q.points : 0, pass ? "Верно" : occupancy === "empty" ? "Пропуск" : occupancy === "partial" ? "Не завершено" : "Ошибка"];
+            });
+        }
+
         function submitQuiz(reason = 'manual') {
             if (!isQuizActive) return;
             isQuizActive = false;
@@ -2495,7 +2550,8 @@
                 obj3: objectivesStats["9.3.2.1"].earnedPts,
                 obj4: objectivesStats["9.3.2.2"].earnedPts,
                 dateFormatted,
-                timestampMs: Date.now()
+                timestampMs: Date.now(),
+                work: { version: 1, time: timeFormatted, reason, questions: snapshotWork9() }
             };
             if (typeof window.saveResultRecord === 'function') {
                 window.saveResultRecord(resultRecordForSave);
