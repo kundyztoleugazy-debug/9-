@@ -124,6 +124,7 @@
     </header>
 
     <!-- Main Container -->
+    <div id="sor9-pending" class="hidden max-w-3xl mx-auto my-2 px-4 py-2 bg-amber-50 rounded text-sm">Есть результат, который ещё не подтверждён журналом. <button type="button" onclick="sor9Retry()" class="underline font-semibold">Повторить отправку</button></div>
     <main class="flex-grow max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
 
         <!-- ================= 1. START SCREEN ================= -->
@@ -445,9 +446,9 @@
                     <div class="p-3.5 rounded-xl bg-emerald-50/80 border border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div class="flex items-center gap-2 text-emerald-950">
                             <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
-                            <span>Результат автоматически записан в личный журнал учителя: <strong class="font-mono select-all">kundyztoleugazy@gmail.com</strong></span>
+                            <span><span id="sor9-save-status" role="status" aria-live="polite">Проверяю запись результата…</span></span>
                         </div>
-                        <span class="font-semibold text-emerald-700">✓ Записано в ведомость</span>
+                        <button type="button" id="sor9-retry" onclick="sor9Retry()" class="hidden underline font-semibold text-slate-900">Повторить отправку</button>
                     </div>
 
                     <div id="objectives-breakdown" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
@@ -618,41 +619,98 @@
         const GOOGLE_SHEET_WEBAPP_URL = "https://script.google.com/macros/s/AKfycbzj2Qyvr34fA9pXSInDbS04eJEcN_HOEqt3n0Cgrfyi2fmzQGy2nbJCPZZBzSQeMM5a/exec";
 
         window.savedResultsList = [];
-        let dbApi = null;
 
-        function sendResultsToGoogleSheet(record) {
-            if (!GOOGLE_SHEET_WEBAPP_URL) return;
+        const PENDING_KEY = "sor9_pending_results_v2";
+        let sending = false;
+        let queue = [];
+        let serverAcked = 0;
+        let localUnavailable = false;
+        function readPending() {
             try {
-                fetch(GOOGLE_SHEET_WEBAPP_URL, {
-                    method: "POST",
-                    mode: "no-cors",
-                    headers: {
-                        "Content-Type": "application/json"
-                    },
-                    body: JSON.stringify({
-                        studentName: record.studentName,
-                        studentClass: record.studentClass,
-                        variant: record.variantCode,
-                        score: `${record.score} / ${record.maxScore}`,
-                        percent: `${record.percentage}%`,
-                        violations: `${record.violations}/3`,
-                        timeSpent: record.timeSpent,
-                        obj1: record.obj1,
-                        obj2: record.obj2,
-                        obj3: record.obj3,
-                        obj4: record.obj4,
-                        dateFormatted: record.dateFormatted
-                    })
-                })
-                .then(() => {
-                    updateJournalStatusUI(`Отправлено в Google Таблицу (${window.savedResultsList.length} зап.) • ${TEACHER_LABEL}`);
-                })
-                .catch(err => {
-                    console.warn("Ошибка отправки в Google Таблицу:", err);
+                const a = JSON.parse(localStorage.getItem(PENDING_KEY) || "[]");
+                return Array.isArray(a) ? a.filter(x => x && /^[A-Za-z0-9_-]{12,100}$/.test(x.attemptId)) : [];
+            } catch (_) { return []; }
+        }
+        function persistPending() {
+            try { localStorage.setItem(PENDING_KEY, JSON.stringify(queue)); localUnavailable = false; }
+            catch (_) { localUnavailable = true; }
+        }
+        function paintSave(text, retry = false) {
+            updateJournalStatusUI(text);
+            const status = document.getElementById("sor9-save-status");
+            const button = document.getElementById("sor9-retry");
+            if (status) status.textContent = text;
+            if (button) button.classList.toggle("hidden", !retry);
+            const notice = document.getElementById("sor9-pending");
+            if (notice) notice.classList.toggle("hidden", !queue.length);
+        }
+        function postGrade9(record) {
+            return new Promise((resolve, reject) => {
+                const nonce = crypto.randomUUID();
+                const iframe = document.createElement("iframe");
+                iframe.name = "sor9_ack_" + nonce;
+                iframe.title = "Служебная отправка результата";
+                iframe.hidden = true;
+                const form = document.createElement("form");
+                form.hidden = true;
+                form.target = iframe.name;
+                form.method = "POST";
+                form.action = GOOGLE_SHEET_WEBAPP_URL;
+                const field = document.createElement("input");
+                field.type = "hidden";
+                field.name = "payload";
+                field.value = JSON.stringify({
+                    nonce,
+                    attemptId: record.attemptId,
+                    studentName: record.studentName,
+                    studentClass: record.studentClass,
+                    variant: record.variantCode,
+                    score: record.score,
+                    violations: record.violations
                 });
-            } catch (e) {
-                console.warn("Не удалось отправить результат в Google Таблицу:", e);
-            }
+                form.append(field);
+                const cleanup = () => {
+                    clearTimeout(timer);
+                    window.removeEventListener("message", got);
+                    iframe.remove();
+                    form.remove();
+                };
+                const got = (e) => {
+                    if (!/^https:\/\/([a-z0-9-]+\.)*(googleusercontent\.com|script\.google\.com)$/i.test(e.origin)) return;
+                    const message = e.data;
+                    if (!message || message.type !== "sor9-journal-ack" || message.nonce !== nonce) return;
+                    cleanup();
+                    if (message.saved === true) resolve();
+                    else reject(new Error("Запись не подтверждена."));
+                };
+                const timer = setTimeout(() => { cleanup(); reject(new Error("Нет подтверждения.")); }, 22000);
+                window.addEventListener("message", got);
+                try {
+                    document.body.append(iframe, form);
+                    form.submit();
+                } catch (error) {
+                    cleanup();
+                    reject(error);
+                }
+            });
+        }
+        async function flushPending() {
+            if (sending) return;
+            if (!queue.length) { paintSave(serverAcked ? "Результат записан в журнал учителя." : "Журнал учителя принимает результаты после завершения СОР."); return; }
+            sending = true;
+            paintSave("Отправляю результат. Не закрывайте вкладку до подтверждения.");
+            try {
+                while (queue.length) {
+                    const rec = queue[0];
+                    await postGrade9(rec);
+                    queue = queue.filter(x => x.attemptId !== rec.attemptId);
+                    persistPending();
+                    serverAcked++;
+                }
+                paintSave("Результат записан в журнал учителя.");
+            } catch (_) {
+                paintSave(localUnavailable ? "Журнал не подтвердил запись. Не закрывайте вкладку, восстановите интернет и нажмите «Повторить отправку»." : "Журнал не подтвердил запись. Результат сохранён в этом браузере. Нажмите «Повторить отправку», когда появится интернет.", true);
+            } finally { sending = false; }
         }
 
         function loadLocalResults() {
@@ -705,58 +763,17 @@
             if (badge) badge.textContent = window.savedResultsList.length;
         }
 
-        async function initResultsStorage() {
-            loadLocalResults();
-            updateSavedCountUI();
-            updateJournalStatusUI(`Журнал синхронизируется с Google Таблицей • Учитель: ${TEACHER_LABEL}`);
-
-            if (!(typeof window.claude !== 'undefined' && typeof window.claude.use === 'function')) {
-                return;
-            }
-
-            try {
-                dbApi = await window.claude.use('db');
-            } catch (e) {
-                dbApi = null;
-            }
-
-            if (!dbApi) {
-                return;
-            }
-
-            try {
-                const resultsQuery = dbApi.collection('sor_results').orderBy('timestampMs', 'desc').limit(500);
-                resultsQuery.onSnapshot((snap) => {
-                    const items = snap.docs.map(d => ({ id: d.id, ...(d.data() || {}) }));
-                    mergeAndSortResults(items);
-                    updateJournalStatusUI(`Общий журнал активен (${window.savedResultsList.length} зап.) • Учитель: ${TEACHER_LABEL}`);
-                }, (err) => {
-                    console.warn("Ошибка подписки на общий журнал:", err);
-                });
-            } catch (e) {
-                console.warn("Не удалось подключить общий журнал:", e);
-            }
-        }
-
-        const resultsReadyPromise = initResultsStorage();
-
-        window.saveResultRecord = async function (record) {
-            const attemptId = record.attemptId || `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-            const fullRecord = { ...record, attemptId, teacherEmail: TEACHER_LABEL };
-
-            mergeAndSortResults([fullRecord]);
-            sendResultsToGoogleSheet(fullRecord);
-
-            await resultsReadyPromise;
-
-            if (!dbApi) return;
-
-            try {
-                await dbApi.collection('sor_results').doc(attemptId).set(fullRecord);
-                updateJournalStatusUI(`Записано в общий журнал (${window.savedResultsList.length} зап.) • ${TEACHER_LABEL}`);
-            } catch (err) {
-                console.warn("Не удалось записать в общий журнал, результат остался только локально:", err);
-            }
+        loadLocalResults();
+        updateSavedCountUI();
+        queue = readPending();
+        window.sor9Retry = flushPending;
+        window.addEventListener("online", flushPending);
+        if (queue.length) setTimeout(flushPending, 500);
+        window.saveResultRecord = function (record) {
+            mergeAndSortResults([record]);
+            if (!queue.some(x => x.attemptId === record.attemptId)) queue.push(record);
+            persistPending();
+            flushPending();
         };
 
         const GOOGLE_FORM_CONFIG = {
@@ -2406,6 +2423,7 @@
         let lastReportSummaryText = "";
 
         function submitQuiz(reason = 'manual') {
+            if (!isQuizActive) return;
             isQuizActive = false;
             submissionReason = reason;
             clearInterval(timerInterval);
@@ -2526,7 +2544,7 @@
                 proctorBanner.className = "px-6 py-3.5 bg-emerald-50 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm";
                 proctorIcon.textContent = "🛡️";
                 proctorStatus.className = "font-semibold text-emerald-900";
-                proctorStatus.textContent = "Нарушений режима тестирования не зафиксировано (0/3). Результат сохранён в журнал.";
+                proctorStatus.textContent = "Нарушений режима тестирования не зафиксировано (0/3).";
                 proctorTimestamps.textContent = "Статус: Чисто";
             } else {
                 proctorBanner.className = "px-6 py-3.5 bg-rose-50 border-b border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm";
